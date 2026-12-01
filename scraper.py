@@ -1,18 +1,25 @@
 import os
+import time
 import feedparser
 import requests
 from bs4 import BeautifulSoup
 from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
-from supabase import create_client
 
-# 1. Initialize Gemini & Supabase clients from GitHub Secrets
-client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-supabase = create_client(
-    os.environ["SUPABASE_URL"],
-    os.environ["SUPABASE_SERVICE_KEY"]
-)
+# 1. Read Secrets
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
+SUPABASE_URL = os.environ["SUPABASE_URL"].strip().rstrip("/")
+SUPABASE_KEY = os.environ["SUPABASE_SERVICE_KEY"].strip()
+
+client = genai.Client(api_key=GEMINI_API_KEY)
+
+SUPABASE_HEADERS = {
+    "apikey": SUPABASE_KEY,
+    "Authorization": f"Bearer {SUPABASE_KEY}",
+    "Content-Type": "application/json",
+    "Prefer": "return=minimal",
+}
 
 # 2. Curated Chinese, French, and English Critical Mineral Feeds
 FEEDS = [
@@ -41,6 +48,25 @@ Focus specifically on export licensing (e.g., China MOFCOM notices), export bans
 If the article is unrelated to critical minerals or energy supply chains, set is_relevant to false.
 """
 
+def url_exists(link: str) -> bool:
+    resp = requests.get(
+        f"{SUPABASE_URL}/rest/v1/mineral_alerts",
+        headers=SUPABASE_HEADERS,
+        params={"select": "id", "source_url": f"eq.{link}"},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    return len(resp.json()) > 0
+
+def insert_alert(row: dict):
+    resp = requests.post(
+        f"{SUPABASE_URL}/rest/v1/mineral_alerts",
+        headers=SUPABASE_HEADERS,
+        json=row,
+        timeout=15,
+    )
+    resp.raise_for_status()
+
 def fetch_clean_text(url: str, fallback_summary: str) -> str:
     try:
         resp = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
@@ -52,26 +78,26 @@ def fetch_clean_text(url: str, fallback_summary: str) -> str:
         return fallback_summary
 
 def run_pipeline():
+    saved_count = 0
     for feed in FEEDS:
+        print(f"Checking feed: {feed['name']}...")
         parsed = feedparser.parse(feed["url"])
-        for entry in parsed.entries[:6]:  # Check latest 6 articles per feed
-            link = entry.get("link", "")
-            title = entry.get("title", "")
-            summary = entry.get("summary", "")
+        for entry in parsed.entries[:6]:
+            link = entry.get("link", "").strip()
+            title = entry.get("title", "").strip()
+            summary = entry.get("summary", "").strip()
             pub_date = entry.get("published", "")[:16]
 
             if not link:
                 continue
 
-            # Skip if URL already exists in Supabase
-            existing = supabase.table("mineral_alerts").select("id").eq("source_url", link).execute()
-            if existing.data:
-                continue
-
-            article_body = fetch_clean_text(link, summary)
-            prompt_content = f"Source: {feed['name']} ({feed['lang']})\nTitle: {title}\nContent: {article_body}"
-
             try:
+                if url_exists(link):
+                    continue
+
+                article_body = fetch_clean_text(link, summary)
+                prompt_content = f"Source: {feed['name']} ({feed['lang']})\nTitle: {title}\nContent: {article_body}"
+
                 response = client.models.generate_content(
                     model="gemini-2.5-flash",
                     contents=prompt_content,
@@ -85,7 +111,7 @@ def run_pipeline():
                 alert = MineralRiskAlert.model_validate_json(response.text)
 
                 if alert.is_relevant and alert.risk_score >= 5:
-                    supabase.table("mineral_alerts").insert({
+                    insert_alert({
                         "published_date": pub_date,
                         "mineral": alert.mineral,
                         "country": alert.country,
@@ -94,10 +120,15 @@ def run_pipeline():
                         "executive_summary": alert.executive_summary,
                         "risk_score": alert.risk_score,
                         "procurement_action": alert.procurement_action,
-                    }).execute()
-                    print(f"Saved: [{alert.risk_score}/10] {alert.mineral} - {title[:50]}")
+                    })
+                    saved_count += 1
+                    print(f"Saved [{alert.risk_score}/10] {alert.mineral}: {title[:60]}")
+
+                time.sleep(1)  # Gentle pause between API calls
             except Exception as e:
-                print(f"Error processing {link}: {e}")
+                print(f"Skipped item due to error: {e}")
+
+    print(f"Done! Total new alerts saved: {saved_count}")
 
 if __name__ == "__main__":
     run_pipeline()
